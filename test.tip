@@ -1,0 +1,15 @@
+fact(n) {
+    var r;
+    if (n == 0) {
+        r = 1;
+    } else {
+        r = n * fact(n - 1);
+    }
+    return r;
+}
+
+main() {
+    var val;
+    val = fact(5);
+    return val;
+}

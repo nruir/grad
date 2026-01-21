@@ -1,0 +1,12 @@
+# OCaml build artifacts
+_build/
+*.native
+*.byte
+*.cmo
+*.cmi
+*.cmx
+*.o
+
+# Editor settings
+.vscode/
+.DS_Store
