@@ -1,92 +1,164 @@
 (* analyzer.ml *)
 open Ast
-open Solver
 
-type env = (id, typ) Hashtbl.t
+exception TypeError of string
 
-(* [[E]] = T 규칙 적용 *)
-let rec analyze_expr (env : env) (e : expr) : typ =
-  match e with
-  | Int _ -> TyInt
-  | Input -> TyInt
-  | Var x -> (try Hashtbl.find env x with Not_found -> failwith ("Undefined: " ^ x))
-  
-  | BinOp (e1, _, e2) ->
-      unify (analyze_expr env e1) TyInt;
-      unify (analyze_expr env e2) TyInt;
-      TyInt
+(* === 1. 타입 정의 (Type Definitions) === *)
+type typ =
+  | TInt                    (* int *)
+  | TFun of typ list * typ  (* (T1, ..., Tn) -> T *)
+  | TPtr of typ             (* &T (Pointer) *)
+  | TVar of tv ref          (* Type Variable *)
 
-  | Alloc e_sub -> 
-      (* [[alloc E]] = ^[[E]] *)
-      TyPtr (analyze_expr env e_sub)
+and tv =
+  | Unbound of int          (* 루트 노드 *)
+  | Link of typ             (* 링크 노드 *)
 
-  | Ref x -> 
-      (* [[&X]] = ^[[X]] *)
-      TyPtr (Hashtbl.find env x)
+(* 새로운 타입 변수 생성 *)
+let gensym_counter = ref 0
+let fresh_tvar () =
+  let id = !gensym_counter in
+  incr gensym_counter;
+  TVar (ref (Unbound id))
 
-  | Deref e_sub ->
-      (* [[*E]] 유도: [[E]] == ^alpha *)
-      let t_e = analyze_expr env e_sub in
-      let alpha = fresh_var () in
-      unify t_e (TyPtr alpha);
-      alpha
+(* === 2. Union-Find 알고리즘 === *)
 
-  | Null -> 
-      TyPtr (fresh_var ())
+(* [FIND] 경로 압축 포함 *)
+let rec find t =
+  match t with
+  | TVar ({ contents = Link parent } as r) ->
+      let root = find parent in
+      r := Link root;
+      root
+  | _ -> t
 
-  | Call (func_expr, args) ->
-      let t_func = analyze_expr env func_expr in
-      let t_args = List.map (analyze_expr env) args in
-      let t_ret = fresh_var () in
-      unify t_func (TyFun (t_args, t_ret));
-      t_ret
+(* [UNIFY] 단일화 연산 *)
+let rec unify t1 t2 =
+  let t1 = find t1 in
+  let t2 = find t2 in
 
-(* Statement 분석 *)
-let rec analyze_stmt (env : env) (s : stmt) =
-  match s with
-  | Assign (x, e) -> 
-      unify (Hashtbl.find env x) (analyze_expr env e)
-  
-  | Store (e1, e2) -> 
-      (* *E1 = E2 implies [[E1]] == ^[[E2]] *)
-      let t1 = analyze_expr env e1 in
-      let t2 = analyze_expr env e2 in
-      unify t1 (TyPtr t2)
+  if t1 == t2 then () (* 물리적으로 같은 객체면 통과 *)
+  else match (t1, t2) with
+  | (TVar r1, TVar r2) -> r1 := Link t2
+  | (TVar r, t) | (t, TVar r) -> r := Link t
+  | (TInt, TInt) -> ()
+  | (TPtr a, TPtr b) -> unify a b
+  | (TFun (args1, ret1), TFun (args2, ret2)) ->
+      if List.length args1 <> List.length args2 then
+        raise (TypeError "Function argument count mismatch");
+      List.iter2 unify args1 args2;
+      unify ret1 ret2
+  | _ -> raise (TypeError "Type Mismatch: Unification failed")
 
-  | Output e -> unify (analyze_expr env e) TyInt
-  | If (c, s1, s2) -> 
-      unify (analyze_expr env c) TyInt; 
-      analyze_stmt env s1; 
-      (match s2 with Some s -> analyze_stmt env s | None -> ())
-  | While (c, s) -> 
-      unify (analyze_expr env c) TyInt; 
-      analyze_stmt env s
-  | Block ss -> List.iter (analyze_stmt env) ss
 
-(* 전체 프로그램 분석 *)
-let run (prog : program) =
-  let global_env = Hashtbl.create 20 in
-  
-  (* 1. 함수 시그니처 등록 *)
-  List.iter (fun f ->
-    let t_ps = List.map (fun _ -> fresh_var ()) f.params in
-    let t_ret = fresh_var () in
-    Hashtbl.add global_env f.fname (TyFun (t_ps, t_ret))
-  ) prog;
+(* === 3. 출력 함수 (핵심 수정: Mu 타입 지원) === *)
+(* 재귀 구조를 탐지하여 μt. (...) 형태로 변환하는 로직 *)
+let string_of_type t =
+  (* 이름 생성기 (t, t1, t2 ...) *)
+  let next_name_idx = ref 0 in
+  let get_next_name () =
+    let i = !next_name_idx in
+    incr next_name_idx;
+    if i = 0 then "t" else "t" ^ string_of_int i
+  in
 
-  (* 2. 바디 분석 *)
-  List.iter (fun f ->
-    let env = Hashtbl.copy global_env in
-    let (t_ps, t_ret) = match Hashtbl.find global_env f.fname with 
-      | TyFun (ps, r) -> (ps, r) | _ -> failwith "Bug" in
+  (* loop: 현재 타입 t와 방문 기록(visited)을 받아 문자열 반환 *)
+  (* visited: (typ * (string * bool ref)) list 
+     -> (타입객체, (할당된이름, 재귀사용여부)) *)
+  let rec loop t visited =
+    let t = find t in (* 항상 대표 원소로 작업 *)
     
-    (* 파라미터 및 로컬 변수 등록 *)
-    List.iter2 (fun n t -> Hashtbl.add env n t) f.params t_ps;
-    List.iter (fun n -> Hashtbl.add env n (fresh_var ())) f.locals;
+    (* 1. 사이클 체크: 이미 방문 중인 노드인지 확인 *)
+    try
+      let (name, used_ref) = List.assq t visited in
+      used_ref := true; (* "이 타입은 재귀적으로 참조되었습니다" 표시 *)
+      name (* 이름(t)만 반환하고 종료 *)
+    with Not_found ->
+      (* 2. 첫 방문: 임시 이름 할당하고 방문 목록에 추가 *)
+      let name = get_next_name () in
+      let used_ref = ref false in
+      let new_visited = (t, (name, used_ref)) :: visited in
+      
+      let body = match t with
+        | TInt -> "int"
+        | TPtr t' -> "↑" ^ loop t' new_visited (* 이미지의 ↑ 기호 사용 *)
+        | TFun (args, ret) ->
+            let args_s = List.map (fun a -> loop a new_visited) args in
+            "(" ^ String.concat ", " args_s ^ ") -> " ^ loop ret new_visited
+        | TVar _ -> "?t" (* Unbound 상태 *)
+      in
+      
+      (* 3. 결과 조합: 만약 재귀적으로 참조되었다면(used_ref가 true) μt. 붙이기 *)
+      if !used_ref then "μ" ^ name ^ ". " ^ body
+      else body
 
-    List.iter (analyze_stmt env) f.body;
-    unify t_ret (analyze_expr env f.ret);
+  in
+  loop t []
 
-    Printf.printf "Function %s : %s\n" f.fname 
-      (Solver.Printer.to_string (Solver.Printer.finalize (Hashtbl.find global_env f.fname)))
-  ) prog
+(* === 4. 분석 로직 (Constraints Extraction) === *)
+module Env = Map.Make(String)
+
+let rec analyze_exp env e =
+  match e with
+  | Int _ | Input -> TInt
+  | Id id -> 
+      (try Env.find id env 
+       with Not_found -> raise (TypeError ("Unbound variable: " ^ id)))
+  | Add(e1, e2) | Sub(e1, e2) | Mul(e1, e2) | Div(e1, e2) ->
+      unify (analyze_exp env e1) TInt; unify (analyze_exp env e2) TInt; TInt
+  | Eq(e1, e2) | Gt(e1, e2) ->
+      unify (analyze_exp env e1) TInt; unify (analyze_exp env e2) TInt; TInt
+  | Alloc e -> TPtr (analyze_exp env e)
+  | VarRef id -> TPtr (analyze_exp env (Id id))
+  | Deref e -> 
+      let alpha = fresh_tvar () in
+      unify (analyze_exp env e) (TPtr alpha); alpha
+  | Null -> TPtr (fresh_tvar ())
+  | Call (func, args) ->
+      let ret_type = fresh_tvar () in
+      let arg_types = List.map (analyze_exp env) args in
+      unify (analyze_exp env func) (TFun (arg_types, ret_type));
+      ret_type
+  | Paren e -> analyze_exp env e
+  | _ -> failwith "Record types not implemented"
+
+let rec analyze_stmt env s ret_type =
+  match s with
+  | Assign (id, e) -> unify (analyze_exp env (Id id)) (analyze_exp env e)
+  | Store (e1, e2) -> unify (analyze_exp env e1) (TPtr (analyze_exp env e2))
+  | Output e -> unify (analyze_exp env e) TInt
+  | Seq (s1, s2) -> analyze_stmt env s1 ret_type; analyze_stmt env s2 ret_type
+  | If (c, s1, s2) ->
+      unify (analyze_exp env c) TInt;
+      analyze_stmt env s1 ret_type;
+      (match s2 with Some s -> analyze_stmt env s ret_type | None -> ())
+  | While (c, s) -> unify (analyze_exp env c) TInt; analyze_stmt env s ret_type
+  | _ -> ()
+
+let analyze prog =
+  Printf.printf "=== Type Analysis Start ===\n";
+  try
+    let global_env = List.fold_left (fun env fn -> 
+      Env.add fn.fname (fresh_tvar ()) env
+    ) Env.empty prog in
+
+    List.iter (fun fn ->
+      let params = List.map (fun _ -> fresh_tvar ()) fn.params in
+      let ret = fresh_tvar () in
+      unify (Env.find fn.fname global_env) (TFun (params, ret));
+      let env = List.fold_left2 (fun e p t -> Env.add p t e) global_env fn.params params in
+      let env = List.fold_left (fun e l -> Env.add l (fresh_tvar ()) e) env fn.locals in
+      analyze_stmt env fn.body ret;
+      unify ret (analyze_exp env fn.ret_expr)
+    ) prog;
+
+    Printf.printf "Result: OK (Constraints Solved)\n";
+    Printf.printf "--- Inferred Types ---\n";
+    List.iter (fun fn ->
+      (* 수정된 string_of_type 사용 *)
+      Printf.printf "%s: %s\n" fn.fname (string_of_type (Env.find fn.fname global_env))
+    ) prog
+
+  with TypeError msg ->
+    Printf.printf "Result: Error\n";
+    Printf.printf "[Type Error] %s\n" msg
